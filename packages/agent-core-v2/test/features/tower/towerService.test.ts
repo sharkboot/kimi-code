@@ -45,7 +45,6 @@ import {
   TOWER_AUTO_WAKE_LIMIT,
   TOWER_INBOX_WAKE_VARIANT,
   TOWER_MODE_TOOLS,
-  TOWER_STALL_THRESHOLD_MS,
 } from '#/features/tower/towerService';
 import { towerKey, TowerInboxSent, type TowerInboxSentPayload } from '#/features/tower/towerOps';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
@@ -3166,25 +3165,9 @@ describe('AgentTowerService', () => {
       expect(tower.autoWakeState().paused).toBe(false);
     });
 
-    it('alerts once per cooldown for a long-running live tower agent with a read-only transcript hint', async () => {
-      const repo = await mkdtemp(join(tmpdir(), 'tower-stall-scan-'));
-      const now = Date.now();
-      let running = true;
-      const handler = {
-        snapshot: () => ({
-          taskId: 'task-slow',
-          status: running ? 'running' : 'success',
-          fields: {
-            task: { kind: 'agent', agentId: 'agent-slow', description: 'M1 w-slow: slow build' },
-          },
-          timing: {
-            total: { startedAt: now - TOWER_STALL_THRESHOLD_MS - 60_000, endedAt: null },
-          },
-        }),
-      };
-      const handlers = vi.spyOn(ix.get(IAgentToolExecutorService), 'handlers').mockReturnValue(
-        running ? ([handler] as never) : ([] as never),
-      );
+    it('reconciles only quiescent missing-event gaps after two idle scans, never running agents', async () => {
+      const repo = await mkdtemp(join(tmpdir(), 'tower-reconcile-'));
+      let latestReview: { mockRestore(): void } | undefined;
       try {
         await initGitRepo(repo);
         await writeFile(join(repo, 'README.md'), '# fixture\n');
@@ -3192,45 +3175,125 @@ describe('AgentTowerService', () => {
         await execFileAsync('git', ['commit', '-m', 'initial'], { cwd: repo });
         const store = new TowerStore(repo);
         await store.init('session-main');
-        const [mission] = await store.plan([{ title: 'slow build', scope: ['src/slow/**'] }]);
-        await store.registerAgent({
-          name: 'w-slow',
-          kind: 'worker',
-          agentId: 'agent-slow',
-          sessionId: 'session-main',
-          missionId: mission!.id,
-          branch: mission!.branch,
-          worktree: mission!.worktree,
-          spawnedAt: new Date(now - TOWER_STALL_THRESHOLD_MS).toISOString(),
-        });
+        const [mLong, mIdle, mPaused, mReview, mReviewed] = await store.plan([
+          { title: 'long training', scope: ['src/long/**'] },
+          { title: 'missing complete', scope: ['src/idle/**'] },
+          { title: 'paused work', scope: ['src/paused/**'] },
+          { title: 'missing review', scope: ['src/review/**'] },
+          { title: 'has review', scope: ['src/reviewed/**'] },
+        ]);
+        for (const [mission, owner] of [
+          [mLong!, 'w-long'],
+          [mIdle!, 'w-idle'],
+          [mPaused!, 'w-paused'],
+        ] as const) {
+          await store.registerAgent({
+            name: owner,
+            kind: 'worker',
+            agentId: `agent-${owner}`,
+            sessionId: 'session-main',
+            missionId: mission.id,
+            branch: mission.branch,
+            worktree: mission.worktree,
+            spawnedAt: new Date().toISOString(),
+          });
+          await store.updateMission('tower', mission.id, { status: 'active', owner }, { silent: true });
+        }
+        await store.updateMission('tower', mPaused!.id, { status: 'paused' }, { silent: true });
+        for (const [mission, reviewer] of [
+          [mReview!, 'r-idle'],
+          [mReviewed!, 'r-ok'],
+        ] as const) {
+          await store.addWorktree(mission.worktree, mission.branch, 'main');
+          const wt = store.abs(join('.tower/worktrees', mission.worktree));
+          await writeFile(join(wt, `${mission.id}.txt`), 'work\n');
+          await execFileAsync('git', ['add', `${mission.id}.txt`], { cwd: wt });
+          await execFileAsync('git', ['commit', '-m', `work ${mission.id}`], { cwd: wt });
+          await store.registerAgent({
+            name: reviewer,
+            kind: 'reviewer',
+            agentId: `agent-${reviewer}`,
+            sessionId: 'session-main',
+            reviewTarget: mission.branch,
+            reviewMissionId: mission.id,
+            spawnedAt: new Date().toISOString(),
+          });
+          await store.updateMission('tower', mission.id, { status: 'completed' }, { silent: true });
+        }
+
+        let idleRevision = 7;
+        const childLoops = new Map<string, { state: 'idle' | 'running'; historyLength: number; revision: number }>([
+          ['agent-w-long', { state: 'running', historyLength: 3, revision: 3 }],
+          ['agent-w-idle', { state: 'idle', historyLength: 4, revision: idleRevision }],
+          ['agent-w-paused', { state: 'idle', historyLength: 2, revision: 2 }],
+          ['agent-r-idle', { state: 'idle', historyLength: 2, revision: 5 }],
+        ]);
+        ix.stub(IAgentLifecycleService, {
+          handleOf: (agentId: string) => {
+            const record = childLoops.get(agentId);
+            if (record === undefined) return undefined;
+            return {
+              accessor: {
+                get: (token: unknown) =>
+                  token === IAgentLoopService
+                    ? {
+                        snapshot: () => ({ state: record.state, queue: [], hasPendingRequests: false }),
+                        history: () => Array.from({ length: record.historyLength }),
+                        historyRevision: () => record.revision,
+                      }
+                    : undefined,
+              },
+            };
+          },
+        } as unknown as IAgentLifecycleService);
         ix.stub(ISessionContext, { cwd: repo, sessionId: 'session-main' } as unknown as ISessionContext);
         const tower = ix.get(IAgentTowerService);
         await tower.enter();
-        const internals = tower as unknown as { scanStalledAgents(at?: number): Promise<void> };
+        const internals = tower as unknown as { reconcileTick(): Promise<void> };
+        latestReview = vi.spyOn(TowerStore.prototype, 'latestReview').mockImplementation(
+          async (branch: string) =>
+            branch === mReviewed!.branch ? ({ reviewer: 'r-ok', round: 1 } as never) : undefined,
+        );
 
-        await internals.scanStalledAgents(now);
-        await flushWake();
-        const first = drainWakeMessages();
-        expect(first).toHaveLength(1);
-        expect(wakeText(first[0]!)).toContain('tower-stall-watch');
-        expect(wakeText(first[0]!)).toContain('w-slow');
-        expect(wakeText(first[0]!)).toContain('tower.worker.transcript({agent_id:"agent-slow"})');
-
-        await internals.scanStalledAgents(now + 60_000);
+        await internals.reconcileTick();
         await Promise.resolve();
         expect(loop.queue.hasPendingRequests()).toBe(false);
 
-        await internals.scanStalledAgents(now + TOWER_STALL_THRESHOLD_MS + 60_000);
+        await internals.reconcileTick();
         await flushWake();
-        const second = drainWakeMessages();
-        expect(second).toHaveLength(1);
-        expect(wakeText(second[0]!)).toContain('tower-stall-watch');
+        const first = drainWakeMessages();
+        expect(first).toHaveLength(1);
+        const text = wakeText(first[0]!);
+        expect(text).toContain('tower-reconcile');
+        expect(text).toContain('tower.worker.transcript({agent_id:"agent-w-idle"})');
+        expect(text).toContain('tower.worker.transcript({agent_id:"agent-r-idle"})');
+        expect(text).not.toContain('w-long');
+        expect(text).not.toContain('w-paused');
+        expect(text).not.toContain('r-ok');
 
-        running = false;
-        handlers.mockReturnValue([] as never);
+        await internals.reconcileTick();
+        await internals.reconcileTick();
+        await Promise.resolve();
+        expect(loop.queue.hasPendingRequests()).toBe(false);
+
+        idleRevision += 1;
+        childLoops.get('agent-w-idle')!.revision = idleRevision;
+        await store.send('w-long', { to: 'tower', subject: 'training progress', body: 'epoch 2' });
+        await internals.reconcileTick();
+        await internals.reconcileTick();
+        await Promise.resolve();
+        expect(loop.queue.hasPendingRequests()).toBe(false);
+        await store.ackInbox('tower', (await store.readUnreadInbox('tower', 5)).map((item) => item.messageId));
+
+        await internals.reconcileTick();
+        await internals.reconcileTick();
+        await flushWake();
+        const advanced = drainWakeMessages();
+        expect(advanced).toHaveLength(1);
+        expect(wakeText(advanced[0]!)).toContain('tower.worker.transcript({agent_id:"agent-w-idle"})');
         await tower.exit();
       } finally {
-        handlers.mockRestore();
+        latestReview?.mockRestore();
         await rm(repo, { recursive: true, force: true });
       }
     });

@@ -6,7 +6,7 @@ import { ScopeActivation, registerScopedService, type ISessionScopeHandle } from
 import { ILogService } from '#/_base/log/log';
 import { userCancellationReason } from '#/_base/utils/abort';
 import { IAgentReminderService } from '#/features/reminder/reminderService';
-import { IAgentLifecycleService, MAIN_AGENT_ID } from '#/session/agentLifecycle/agentLifecycle';
+import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { IAgentLoopService, type LoopNotifyHandle } from '#/agent/loop/loop';
 import { IAgentModeMutexService } from '#/agent/modeMutex/modeMutex';
 import { TurnStarted } from '#/agent/loop/turnEvents';
@@ -16,7 +16,6 @@ import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentToolApprovalService } from '#/agent/toolApproval/toolApproval';
 import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
-import { agentTaskInfo } from '#/agent/task/handler';
 import type { AgentTaskInfo } from '#/agent/task/types';
 import { TaskTerminatedNotice } from '#/agent/task/taskOps';
 import { denyToolExecution } from '#/agent/toolExecutor/beforeToolExecuteEvent';
@@ -75,6 +74,12 @@ import {
   type TowerExitReason,
 } from './tower';
 import { isTowerFeatureAssembled } from './towerFeature';
+import {
+  collectTowerReconcileGaps,
+  TOWER_RECONCILE_ALERT_LIMIT,
+  TOWER_RECONCILE_SENDER,
+  TOWER_RECONCILE_TICK_MS,
+} from './reconcileWatch';
 import { TowerInboxSent, TowerModeEnter, TowerModeExit, towerKey, towerOwnerKey } from './towerOps';
 import { newTowerStore, runningTowerAgentIds } from './sandbox/ops/support';
 
@@ -84,8 +89,6 @@ const TOWER_FLAG_VETO_TOOLS: ReadonlySet<string> = new Set(TOWER_TOOL_NAMES);
 export const TOWER_INBOX_WAKE_VARIANT = 'tower_inbox';
 
 export const TOWER_AUTO_WAKE_LIMIT = 8;
-export const TOWER_STALL_THRESHOLD_MS = 15 * 60_000;
-export const TOWER_STALL_TICK_MS = 60_000;
 
 const WAKE_SUBJECT_PREVIEW_MAX = 120;
 const WAKE_BATCH_LIMIT = 6;
@@ -105,10 +108,6 @@ interface InboxWakeItem {
 interface InboxWakeBatch {
   readonly items: readonly InboxWakeItem[];
   readonly omitted: number;
-}
-
-function formatElapsedMinutes(ms: number): string {
-  return `${String(Math.max(1, Math.round(ms / 60_000)))}m`;
 }
 
 export class AgentTowerService extends Disposable implements IAgentTowerService {
@@ -136,6 +135,7 @@ export class AgentTowerService extends Disposable implements IAgentTowerService 
     @IBashParserService private readonly bashParser: IBashParserService,
     @ISessionWorkspaceContext private readonly workspaceCtx: ISessionWorkspaceContext | undefined,
     @ref(IAgentModeMutexService) private readonly modeMutex: LiveRef<IAgentModeMutexService>,
+    @IAgentLifecycleService private readonly agentLifecycle: IAgentLifecycleService | undefined,
   ) {
     super();
     this.agentState.contributeState(towerKey);
@@ -240,7 +240,7 @@ export class AgentTowerService extends Disposable implements IAgentTowerService 
     this._register(
       toDisposable(() => {
         this.wakeDisposed = true;
-        this.stopStallWatch();
+        this.stopReconcileWatch();
       }),
     );
     this._register(
@@ -532,7 +532,7 @@ export class AgentTowerService extends Disposable implements IAgentTowerService 
   }
 
   private dispatchEnter(): void {
-    this.startStallWatch();
+    this.startReconcileWatch();
     void this.dispatcher.dispatch(
       new TowerModeEnter({
         agentId: this.agentCtx.agentId,
@@ -569,7 +569,7 @@ export class AgentTowerService extends Disposable implements IAgentTowerService 
     this.wakeAbortedForUserPrompt = false;
     this.consecutiveAutoWakes = 0;
     this.autoWakePaused = false;
-    this.stopStallWatch();
+    this.stopReconcileWatch();
   }
 
   private async adoptTowerRoster(): Promise<void> {
@@ -743,9 +743,6 @@ export class AgentTowerService extends Disposable implements IAgentTowerService 
   private wakeAbortedForUserPrompt = false;
   private consecutiveAutoWakes = 0;
   private autoWakePaused = false;
-  private stallTimer: ReturnType<typeof setInterval> | undefined;
-  private stallScanning = false;
-  private readonly stallAlertedAt = new Map<string, number>();
 
   autoWakeState(): TowerAutoWakeState {
     return {
@@ -755,70 +752,124 @@ export class AgentTowerService extends Disposable implements IAgentTowerService 
     };
   }
 
-  private startStallWatch(): void {
-    if (this.agentCtx.agentId !== MAIN_AGENT_ID || this.stallTimer !== undefined) return;
-    this.stallTimer = setInterval(() => {
-      void this.scanStalledAgents().catch((error: unknown) => {
+  private reconcileTimer: ReturnType<typeof setInterval> | undefined;
+  private reconcileScanning = false;
+  private readonly reconcilePending = new Map<string, string>();
+  private readonly reconcileAlerted = new Set<string>();
+
+  private startReconcileWatch(): void {
+    if (this.agentCtx.agentId !== 'main' || this.reconcileTimer !== undefined) return;
+    this.reconcileTimer = setInterval(() => {
+      void this.reconcileTick().catch((error: unknown) => {
         this.log.warn(
-          `tower stall scan failed: ${error instanceof Error ? error.message : String(error)}`,
+          `tower reconcile scan failed: ${error instanceof Error ? error.message : String(error)}`,
         );
       });
-    }, TOWER_STALL_TICK_MS);
-    this.stallTimer.unref?.();
+    }, TOWER_RECONCILE_TICK_MS);
+    this.reconcileTimer.unref?.();
   }
 
-  private stopStallWatch(): void {
-    if (this.stallTimer !== undefined) clearInterval(this.stallTimer);
-    this.stallTimer = undefined;
-    this.stallAlertedAt.clear();
+  private stopReconcileWatch(): void {
+    if (this.reconcileTimer !== undefined) clearInterval(this.reconcileTimer);
+    this.reconcileTimer = undefined;
+    this.reconcilePending.clear();
+    this.reconcileAlerted.clear();
   }
 
-  private async scanStalledAgents(now = Date.now()): Promise<void> {
-    if (this.stallScanning || this.agentCtx.agentId !== MAIN_AGENT_ID || !this.isActive) return;
-    this.stallScanning = true;
+  private mainIdle(): boolean {
+    if (this.wakeDisposed || !this.isActive || this.loop === undefined || this.inboxWakePending) {
+      return false;
+    }
+    const snapshot = this.loop.snapshot();
+    return snapshot.state === 'idle' && !snapshot.hasPendingRequests;
+  }
+
+  private async reconcileTick(): Promise<void> {
+    if (
+      this.reconcileScanning ||
+      this.agentCtx.agentId !== 'main' ||
+      this.agentLifecycle === undefined ||
+      !this.mainIdle()
+    ) {
+      return;
+    }
+    this.reconcileScanning = true;
     try {
-      const running = new Map<string, number>();
-      for (const handler of this.toolExecutor.handlers()) {
-        if (handler.snapshot().status !== 'running') continue;
-        const info = agentTaskInfo(handler);
-        if (info.kind === 'agent' && info.agentId !== undefined) {
-          running.set(info.agentId, info.startedAt);
-        }
-      }
-      for (const agentId of this.stallAlertedAt.keys()) {
-        if (!running.has(agentId)) this.stallAlertedAt.delete(agentId);
-      }
-      const due = [...running].filter(([agentId, startedAt]) => {
-        const baseline = Math.max(startedAt, this.stallAlertedAt.get(agentId) ?? 0);
-        return now - baseline >= TOWER_STALL_THRESHOLD_MS;
-      });
-      if (due.length === 0) return;
       const store = newTowerStore(this.sessionCtx);
       const state = await store.load().catch(() => undefined);
-      if (state === undefined || this.wakeDisposed || !this.isActive) return;
+      if (state === undefined || !this.mainIdle()) {
+        this.reconcilePending.clear();
+        return;
+      }
+      if (
+        (state.sessionId !== undefined && state.sessionId !== this.sessionCtx.sessionId) ||
+        (await store.readUnreadInbox(TOWER_NAME, 1)).length > 0
+      ) {
+        this.reconcilePending.clear();
+        return;
+      }
+      const reviewByBranch = new Map(
+        await mapWithConcurrency(
+          state.missions.filter(
+            (mission) => mission.kind === 'build' && mission.status === 'completed',
+          ),
+          TOWER_GIT_CONCURRENCY,
+          async (mission) =>
+            [mission.branch, (await store.latestReview(mission.branch)) !== undefined] as const,
+        ),
+      );
+      if (!this.mainIdle()) {
+        this.reconcilePending.clear();
+        return;
+      }
+      const lifecycle = this.agentLifecycle;
+      const gaps = collectTowerReconcileGaps({
+        state,
+        runningAgentIds: runningTowerAgentIds(this.toolExecutor),
+        alerted: this.reconcileAlerted,
+        hasReview: (branch) => reviewByBranch.get(branch) === true,
+        loopView: (agentId) => {
+          const handle = lifecycle.handleOf(agentId);
+          if (handle === undefined) return { idle: true, fingerprint: 'cold' };
+          const child = handle.accessor.get(IAgentLoopService);
+          const snapshot = child.snapshot();
+          return {
+            idle:
+              snapshot.state === 'idle' &&
+              snapshot.queue.length === 0 &&
+              !snapshot.hasPendingRequests,
+            fingerprint: `${String(child.history().length)}:${String(child.historyRevision())}`,
+          };
+        },
+      });
+      const seen = new Set<string>();
       let enqueued = false;
-      for (const [agentId, startedAt] of due) {
-        if (!running.has(agentId)) continue;
-        this.stallAlertedAt.set(agentId, now);
-        const entry = store.resolveAgent(state, agentId);
-        if (entry === undefined || entry.diedAt !== undefined) continue;
-        const missionId = entry.missionId ?? entry.reviewMissionId;
-        const mission = state.missions.find((candidate) => candidate.id === missionId);
-        if (mission !== undefined && (mission.status === 'merged' || mission.status === 'abandoned')) {
+      for (const gap of gaps) {
+        seen.add(gap.agentId);
+        if (this.reconcilePending.get(gap.agentId) !== gap.key) {
+          this.reconcilePending.set(gap.agentId, gap.key);
           continue;
         }
-        const minutes = formatElapsedMinutes(now - startedAt);
+        this.reconcilePending.delete(gap.agentId);
+        this.reconcileAlerted.add(gap.key);
+        if (this.reconcileAlerted.size > TOWER_RECONCILE_ALERT_LIMIT) {
+          const oldest = this.reconcileAlerted.values().next().value;
+          if (oldest !== undefined) this.reconcileAlerted.delete(oldest);
+        }
         this.enqueueInboxWake({
-          key: `stall:${agentId}:${String(now)}`,
-          from: 'tower-stall-watch',
-          subject: `stall? ${entry.name.slice(0, 16)} (~${minutes}) — inspect: tower.worker.transcript({agent_id:"${agentId}"})`,
-          ...(missionId === undefined ? {} : { missionId }),
+          key: `reconcile:${gap.key}`,
+          from: TOWER_RECONCILE_SENDER,
+          subject: gap.subject,
+          missionId: gap.missionId,
         });
         enqueued = true;
       }
+      for (const agentId of this.reconcilePending.keys()) {
+        if (!seen.has(agentId)) this.reconcilePending.delete(agentId);
+      }
       if (enqueued) this.scheduleInboxWake();
     } finally {
-      this.stallScanning = false;
+      this.reconcileScanning = false;
     }
   }
 
