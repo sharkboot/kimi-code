@@ -793,6 +793,33 @@ describe('plan', () => {
     expect(missionFile).toContain('- [ ] implement');
   });
 
+  it('lists only open rows in MISSIONS.md while labeling closed dependencies and bounding closed history', async () => {
+    await store.init();
+    await store.plan([
+      ...Array.from({ length: 6 }, (_, index) => ({
+        title: `Done part ${String(index + 1)}`,
+        scope: [`src/done${String(index + 1)}/**`],
+      })),
+      { title: 'Open tail', scope: ['src/tail/**'], deps: ['M1'] },
+    ]);
+    for (const id of ['M1', 'M2', 'M3', 'M4', 'M5', 'M6']) {
+      await store.updateMission('tower', id, { status: 'abandoned' });
+    }
+
+    const index = await readFile(join(repo, '.tower/comms/MISSIONS.md'), 'utf8');
+    expect(index).toContain('Open: 1 · Closed: 6 mission(s) omitted');
+    expect(index).toContain('| M7 | Open tail |');
+    expect(index).not.toContain('| M1 |');
+    expect(index).not.toContain('| M6 |');
+    expect(index).toContain('M1 (abandoned) → M7');
+    expect(index).toContain('M6 🚫 abandoned');
+    expect(index).toContain('M2 🚫 abandoned');
+    expect(index).not.toContain('M1 🚫 abandoned');
+    expect(index).toContain('include_closed: true');
+    const missionFiles = await readdir(join(repo, '.tower/comms/missions'));
+    expect(missionFiles.some((name) => name.startsWith('M1-'))).toBe(true);
+  });
+
   it('renders the mission kind in MISSIONS.md and the mission file', async () => {
     await store.plan([
       { title: 'Artifact engine', scope: ['artifacts/**'], kind: 'artifact' },

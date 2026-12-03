@@ -154,6 +154,14 @@ export const TowerGateReadInputSchema = z
   })
   .strict();
 
+export const TowerWorkerTranscriptInputSchema = z
+  .object({
+    agent_id: z.string().trim().min(1),
+    turns: z.number().int().min(1).max(20).optional(),
+    offset: z.number().int().min(0).optional(),
+  })
+  .strict();
+
 export const TowerInboxListInputSchema = z
   .object({
     limit: z.number().int().positive().optional(),

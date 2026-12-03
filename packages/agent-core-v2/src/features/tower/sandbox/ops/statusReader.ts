@@ -1,5 +1,6 @@
 import { userCancellationReason } from '#/_base/utils/abort';
 import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
+import type { TowerAutoWakeState } from '#/features/tower/tower';
 import {
   mapWithConcurrency,
   resolveTowerRepoRoot,
@@ -113,6 +114,7 @@ export interface InitializedTowerStatus extends TowerStateView {
   readonly inbox: { readonly unread: number; readonly total: number };
   readonly concurrency: TowerStatusConcurrency;
   readonly recentActivity: readonly string[];
+  readonly autoWakes?: TowerAutoWakeState;
 }
 
 export type TowerStatus =
@@ -126,6 +128,7 @@ export interface ReadTowerStatusInput {
   readonly toolExecutor: IAgentToolExecutorService;
   readonly concurrency: () => TowerStatusConcurrency;
   readonly includeClosed?: boolean;
+  readonly autoWakes?: TowerAutoWakeState;
 }
 
 export async function readTowerStatus(input: ReadTowerStatusInput): Promise<TowerStatus> {
@@ -179,6 +182,7 @@ export async function readTowerStatus(input: ReadTowerStatusInput): Promise<Towe
     inbox,
     concurrency,
     recentActivity,
+    ...(input.autoWakes === undefined ? {} : { autoWakes: input.autoWakes }),
   };
 }
 
@@ -326,6 +330,11 @@ export async function readTowerStatusSummary(input: ReadTowerStatusInput): Promi
     ...summaryGate(status.gate),
     `Inbox: ${String(status.inbox.unread)} unread / ${String(status.inbox.total)} total message(s)`,
     `Concurrency: ${summaryConcurrency(status.concurrency)}`,
+    ...(status.autoWakes?.paused === true
+      ? [
+          `Auto-wake: PAUSED after ${String(status.autoWakes.limit)} consecutive tower wake turn(s) without user input — unread inbox stays on disk; any user message resets and resumes it`,
+        ]
+      : []),
     'Recent activity:',
     ...(status.recentActivity.length > 0
       ? status.recentActivity.map((line) => `  ${line}`)

@@ -6,7 +6,7 @@ import { ScopeActivation, registerScopedService, type ISessionScopeHandle } from
 import { ILogService } from '#/_base/log/log';
 import { userCancellationReason } from '#/_base/utils/abort';
 import { IAgentReminderService } from '#/features/reminder/reminderService';
-import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
+import { IAgentLifecycleService, MAIN_AGENT_ID } from '#/session/agentLifecycle/agentLifecycle';
 import { IAgentLoopService, type LoopNotifyHandle } from '#/agent/loop/loop';
 import { IAgentModeMutexService } from '#/agent/modeMutex/modeMutex';
 import { TurnStarted } from '#/agent/loop/turnEvents';
@@ -16,6 +16,7 @@ import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentToolApprovalService } from '#/agent/toolApproval/toolApproval';
 import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
+import { agentTaskInfo } from '#/agent/task/handler';
 import type { AgentTaskInfo } from '#/agent/task/types';
 import { TaskTerminatedNotice } from '#/agent/task/taskOps';
 import { denyToolExecution } from '#/agent/toolExecutor/beforeToolExecuteEvent';
@@ -69,6 +70,7 @@ import {
   TOWER_SANDBOX_OP_METADATA,
   TOWER_TOOL_NAMES,
   TOWER_WORKER_PROFILE,
+  type TowerAutoWakeState,
   type TowerEnterResult,
   type TowerExitReason,
 } from './tower';
@@ -80,6 +82,10 @@ export const TOWER_MODE_TOOLS: readonly string[] = TOWER_TOOL_NAMES;
 const TOWER_FLAG_VETO_TOOLS: ReadonlySet<string> = new Set(TOWER_TOOL_NAMES);
 
 export const TOWER_INBOX_WAKE_VARIANT = 'tower_inbox';
+
+export const TOWER_AUTO_WAKE_LIMIT = 8;
+export const TOWER_STALL_THRESHOLD_MS = 15 * 60_000;
+export const TOWER_STALL_TICK_MS = 60_000;
 
 const WAKE_SUBJECT_PREVIEW_MAX = 120;
 const WAKE_BATCH_LIMIT = 6;
@@ -99,6 +105,10 @@ interface InboxWakeItem {
 interface InboxWakeBatch {
   readonly items: readonly InboxWakeItem[];
   readonly omitted: number;
+}
+
+function formatElapsedMinutes(ms: number): string {
+  return `${String(Math.max(1, Math.round(ms / 60_000)))}m`;
 }
 
 export class AgentTowerService extends Disposable implements IAgentTowerService {
@@ -182,6 +192,7 @@ export class AgentTowerService extends Disposable implements IAgentTowerService 
         }
         this.wakeTurnId = event.turnId;
         this.wakeTurnBatch = this.inboxWakeLastNotified;
+        this.consecutiveAutoWakes += 1;
       }),
     );
     this._register(
@@ -212,6 +223,9 @@ export class AgentTowerService extends Disposable implements IAgentTowerService 
           event.origin.kind === 'plugin_command' ||
           (event.origin.kind === 'skill_activation' && event.origin.trigger === 'user-slash');
         if (!userInitiated) return;
+        this.consecutiveAutoWakes = 0;
+        this.autoWakePaused = false;
+        if (this.inboxWakeItems.length > 0) this.scheduleInboxWake();
         const turnId = this.wakeTurnId;
         if (turnId === undefined) return;
         queueMicrotask(() => {
@@ -226,6 +240,7 @@ export class AgentTowerService extends Disposable implements IAgentTowerService 
     this._register(
       toDisposable(() => {
         this.wakeDisposed = true;
+        this.stopStallWatch();
       }),
     );
     this._register(
@@ -517,6 +532,7 @@ export class AgentTowerService extends Disposable implements IAgentTowerService 
   }
 
   private dispatchEnter(): void {
+    this.startStallWatch();
     void this.dispatcher.dispatch(
       new TowerModeEnter({
         agentId: this.agentCtx.agentId,
@@ -551,6 +567,9 @@ export class AgentTowerService extends Disposable implements IAgentTowerService 
     this.wakeTurnBatch = undefined;
     this.wakeTurnId = undefined;
     this.wakeAbortedForUserPrompt = false;
+    this.consecutiveAutoWakes = 0;
+    this.autoWakePaused = false;
+    this.stopStallWatch();
   }
 
   private async adoptTowerRoster(): Promise<void> {
@@ -722,6 +741,86 @@ export class AgentTowerService extends Disposable implements IAgentTowerService 
   private wakeTurnId: number | undefined;
   private wakeTurnBatch: InboxWakeBatch | undefined;
   private wakeAbortedForUserPrompt = false;
+  private consecutiveAutoWakes = 0;
+  private autoWakePaused = false;
+  private stallTimer: ReturnType<typeof setInterval> | undefined;
+  private stallScanning = false;
+  private readonly stallAlertedAt = new Map<string, number>();
+
+  autoWakeState(): TowerAutoWakeState {
+    return {
+      consecutive: this.consecutiveAutoWakes,
+      limit: TOWER_AUTO_WAKE_LIMIT,
+      paused: this.autoWakePaused,
+    };
+  }
+
+  private startStallWatch(): void {
+    if (this.agentCtx.agentId !== MAIN_AGENT_ID || this.stallTimer !== undefined) return;
+    this.stallTimer = setInterval(() => {
+      void this.scanStalledAgents().catch((error: unknown) => {
+        this.log.warn(
+          `tower stall scan failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+    }, TOWER_STALL_TICK_MS);
+    this.stallTimer.unref?.();
+  }
+
+  private stopStallWatch(): void {
+    if (this.stallTimer !== undefined) clearInterval(this.stallTimer);
+    this.stallTimer = undefined;
+    this.stallAlertedAt.clear();
+  }
+
+  private async scanStalledAgents(now = Date.now()): Promise<void> {
+    if (this.stallScanning || this.agentCtx.agentId !== MAIN_AGENT_ID || !this.isActive) return;
+    this.stallScanning = true;
+    try {
+      const running = new Map<string, number>();
+      for (const handler of this.toolExecutor.handlers()) {
+        if (handler.snapshot().status !== 'running') continue;
+        const info = agentTaskInfo(handler);
+        if (info.kind === 'agent' && info.agentId !== undefined) {
+          running.set(info.agentId, info.startedAt);
+        }
+      }
+      for (const agentId of this.stallAlertedAt.keys()) {
+        if (!running.has(agentId)) this.stallAlertedAt.delete(agentId);
+      }
+      const due = [...running].filter(([agentId, startedAt]) => {
+        const baseline = Math.max(startedAt, this.stallAlertedAt.get(agentId) ?? 0);
+        return now - baseline >= TOWER_STALL_THRESHOLD_MS;
+      });
+      if (due.length === 0) return;
+      const store = newTowerStore(this.sessionCtx);
+      const state = await store.load().catch(() => undefined);
+      if (state === undefined || this.wakeDisposed || !this.isActive) return;
+      let enqueued = false;
+      for (const [agentId, startedAt] of due) {
+        if (!running.has(agentId)) continue;
+        this.stallAlertedAt.set(agentId, now);
+        const entry = store.resolveAgent(state, agentId);
+        if (entry === undefined || entry.diedAt !== undefined) continue;
+        const missionId = entry.missionId ?? entry.reviewMissionId;
+        const mission = state.missions.find((candidate) => candidate.id === missionId);
+        if (mission !== undefined && (mission.status === 'merged' || mission.status === 'abandoned')) {
+          continue;
+        }
+        const minutes = formatElapsedMinutes(now - startedAt);
+        this.enqueueInboxWake({
+          key: `stall:${agentId}:${String(now)}`,
+          from: 'tower-stall-watch',
+          subject: `stall? ${entry.name.slice(0, 16)} (~${minutes}) — inspect: tower.worker.transcript({agent_id:"${agentId}"})`,
+          ...(missionId === undefined ? {} : { missionId }),
+        });
+        enqueued = true;
+      }
+      if (enqueued) this.scheduleInboxWake();
+    } finally {
+      this.stallScanning = false;
+    }
+  }
 
   private onTowerInboxSent(event: TowerInboxSent): void {
     if (this.agentCtx.agentId !== 'main') return;
@@ -787,6 +886,10 @@ export class AgentTowerService extends Disposable implements IAgentTowerService 
       return;
     }
     if (this.inboxWakeItems.length === 0) return;
+    if (this.consecutiveAutoWakes >= TOWER_AUTO_WAKE_LIMIT) {
+      this.autoWakePaused = true;
+      return;
+    }
     const batch: InboxWakeBatch = {
       items: this.inboxWakeItems,
       omitted: this.inboxWakeOmitted,

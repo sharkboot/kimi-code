@@ -38,6 +38,8 @@ import { TowerCompleteOp, TowerReviewOp, TowerSendOp } from '#/features/tower/sa
 import { TowerMissionOp } from '#/features/tower/sandbox/ops/tracking';
 import { TowerInitOp, TowerPlanOp, TowerTeardownOp } from '#/features/tower/sandbox/ops/workspace';
 import { readTowerMissions, readTowerStatus, readTowerStatusSummary } from '#/features/tower/sandbox/ops/statusReader';
+import { readTowerWorkerTranscript } from '#/features/tower/sandbox/ops/transcript';
+import type { ContextMessage } from '#/agent/contextMemory/types';
 import { callerName, TOWER_MODE_USER_ENABLED_ONLY } from '#/features/tower/sandbox/ops/support';
 
 import { executeTool } from '../../../tools/fixtures/execute-tool';
@@ -160,6 +162,7 @@ beforeEach(async () => {
         },
         isBranchLeased: () => false,
         withBranchLease: <T>(_branch: string, execute: () => Promise<T>) => execute(),
+        autoWakeState: () => ({ consecutive: 0, limit: 8, paused: false }),
       });
       reg.defineInstance(ISessionManager, {
         get: (id: string) => (liveSessionIds.includes(id) ? {} : undefined),
@@ -1459,6 +1462,138 @@ describe('tower status', () => {
     ).toHaveLength(22);
     expect(summary).toContain('worker-01 (worker)');
     expect(summary).toContain('Awaiting spawn:');
+  });
+});
+
+describe('readTowerWorkerTranscript', () => {
+  it('pages folded turns read-only for live agents and returns recorded death info for cold agents', async () => {
+    const store = new TowerStore(repo);
+    await store.init(currentSessionId);
+    const [mission] = await store.plan([{ title: 'transcript probe', scope: ['src/probe/**'] }]);
+    await store.registerAgent({
+      name: 'w-live',
+      kind: 'worker',
+      agentId: 'agent-live',
+      sessionId: currentSessionId,
+      missionId: mission!.id,
+      branch: mission!.branch,
+      worktree: mission!.worktree,
+      spawnedAt: new Date().toISOString(),
+    });
+    await store.registerAgent({
+      name: 'r-dead',
+      kind: 'reviewer',
+      agentId: 'agent-dead',
+      sessionId: currentSessionId,
+      reviewTarget: mission!.branch,
+      reviewMissionId: mission!.id,
+      spawnedAt: new Date().toISOString(),
+    });
+    await store.markAgentDied('agent-dead', 'failed', 'provider blew up', currentSessionId);
+
+    const history: ContextMessage[] = [
+      { role: 'user', content: [{ type: 'text', text: 'build M1' }], origin: { kind: 'user' } },
+      {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'starting' }],
+        toolCalls: [{ type: 'function', id: 'c1', name: 'Read', arguments: '{}' }],
+      },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'file body' }] },
+      { role: 'user', content: [{ type: 'text', text: 'second turn task' }], origin: { kind: 'user' } },
+      {
+        role: 'user',
+        content: [{ type: 'text', text: 'mid-turn steer' }],
+        origin: { kind: 'injection', variant: 'tower_inbox_steer' },
+      },
+      {
+        role: 'assistant',
+        content: [],
+        toolCalls: [{ type: 'function', id: 'c2', name: 'Bash', arguments: '{}' }],
+      },
+      { role: 'tool', toolCallId: 'c2', content: [{ type: 'text', text: 'exit code 2' }], isError: true },
+    ];
+    const submit = vi.fn();
+    const notify = vi.fn();
+    const liveLoop = {
+      history: () => history,
+      snapshot: () => ({ state: 'running', queue: [] }),
+      submit,
+      notify,
+    };
+    const handleOf = vi.spyOn(ix.get(IAgentLifecycleService), 'handleOf').mockImplementation((id: string) =>
+      id === 'agent-live'
+        ? ({ accessor: { get: (token: unknown) => (token === IAgentLoopService ? liveLoop : undefined) } } as never)
+        : undefined,
+    );
+    const lifecycle = ix.get(IAgentLifecycleService);
+    try {
+      const first = await readTowerWorkerTranscript({
+        store,
+        agentLifecycle: lifecycle,
+        agentId: 'agent-live',
+        turns: 1,
+        offset: 0,
+      });
+      expect(first).toMatchObject({
+        name: 'w-live',
+        live: true,
+        running: true,
+        totalTurns: 2,
+        offset: 0,
+        nextOffset: 1,
+      });
+      const newest = first.turns[0]!;
+      expect(newest.index).toBe(2);
+      expect(newest.running).toBe(true);
+      expect(newest.entries).toEqual([
+        'task: second turn task',
+        'steer: mid-turn steer',
+        'tool Bash ERROR: exit code 2',
+      ]);
+
+      const older = await readTowerWorkerTranscript({
+        store,
+        agentLifecycle: lifecycle,
+        agentId: 'agent-live',
+        turns: 1,
+        offset: 1,
+      });
+      expect(older.nextOffset).toBeUndefined();
+      expect(older.turns[0]).toMatchObject({ index: 1, running: false });
+      expect(older.turns[0]!.entries).toEqual([
+        'task: build M1',
+        'assistant: starting',
+        'tool Read: ok',
+      ]);
+      await expect(
+        readTowerWorkerTranscript({ store, agentLifecycle: lifecycle, agentId: 'agent-live', turns: 2, offset: 2 }),
+      ).rejects.toThrow(/exceeds total turns/);
+      await expect(
+        readTowerWorkerTranscript({ store, agentLifecycle: lifecycle, agentId: 'agent-outside', turns: 2, offset: 0 }),
+      ).rejects.toThrow(/not a tower participant/);
+
+      const cold = await readTowerWorkerTranscript({
+        store,
+        agentLifecycle: lifecycle,
+        agentId: 'agent-dead',
+        turns: 2,
+        offset: 0,
+      });
+      expect(cold).toMatchObject({
+        name: 'r-dead',
+        kind: 'reviewer',
+        live: false,
+        running: false,
+        deathStatus: 'failed',
+        deathReason: 'provider blew up',
+        totalTurns: 0,
+        turns: [],
+      });
+      expect(submit).not.toHaveBeenCalled();
+      expect(notify).not.toHaveBeenCalled();
+    } finally {
+      handleOf.mockRestore();
+    }
   });
 });
 

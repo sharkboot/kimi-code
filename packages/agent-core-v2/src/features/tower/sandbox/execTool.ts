@@ -7,7 +7,7 @@ import { IAgentToolExecutorService, type AgentToolExecutionHandler } from '#/age
 import { IAgentToolResultTruncationService } from '#/agent/toolResultTruncation/toolResultTruncation';
 import { ITowerRateLimitService } from '#/features/tower/towerRateLimit';
 import { IAgentTowerService, TOWER_SANDBOX_OP_METADATA, TOWER_WORKER_PROFILE } from '#/features/tower/tower';
-import { MAIN_AGENT_ID } from '#/session/agentLifecycle/agentLifecycle';
+import { IAgentLifecycleService, MAIN_AGENT_ID } from '#/session/agentLifecycle/agentLifecycle';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { isToolDetachAck, LegacyExecutableToolAdapter } from '#/tool/executor';
 import { toInputJsonSchema } from '#/tool/input-schema';
@@ -41,6 +41,7 @@ import {
   TowerSpawnInputSchema,
   TowerStateReadInputSchema,
   TowerTeardownInputSchema,
+  TowerWorkerTranscriptInputSchema,
 } from './schemas';
 import { TowerMergeOp, TowerRebaseOp } from './ops/integration';
 import { TowerCompleteOp, TowerReviewOp, TowerSendOp } from './ops/messaging';
@@ -48,6 +49,7 @@ import { TowerSpawnOp } from './ops/spawn';
 import { TowerFindingOp, TowerMissionOp } from './ops/tracking';
 import { TowerInitOp, TowerPlanOp, TowerTeardownOp } from './ops/workspace';
 import { readTowerGate, readTowerMissions, readTowerStatus } from './ops/statusReader';
+import { readTowerWorkerTranscript } from './ops/transcript';
 import {
   callerName,
   newTowerStore,
@@ -64,12 +66,20 @@ import {
 } from './exec';
 
 const MAX_TOWER_EXEC_OPS = 64;
-const MAIN_READ_METHODS = ['status', 'missions', 'gate', 'inbox.list', 'inbox.ack'] as const;
+const MAIN_READ_METHODS = [
+  'status',
+  'missions',
+  'gate',
+  'worker.transcript',
+  'inbox.list',
+  'inbox.ack',
+] as const;
 const WORKER_READ_METHODS = ['status', 'missions', 'inbox.list', 'inbox.ack'] as const;
 const PASSIVE_READ_METHODS: ReadonlySet<string> = new Set([
   'status',
   'missions',
   'gate',
+  'worker.transcript',
   'inbox.list',
 ]);
 type ReadMethod = (typeof MAIN_READ_METHODS)[number];
@@ -148,6 +158,7 @@ export class TowerExecTool implements ITowerExecTool {
     @ITowerRateLimitService private readonly rateLimit: ITowerRateLimitService,
     @IAgentLoopService private readonly loop: IAgentLoopService,
     @IAgentToolResultTruncationService private readonly truncation: IAgentToolResultTruncationService,
+    @IAgentLifecycleService private readonly agentLifecycle: IAgentLifecycleService,
     @IInstantiationService instantiation: IInstantiationService,
   ) {
     const worker = this.isWorker;
@@ -262,6 +273,7 @@ export class TowerExecTool implements ITowerExecTool {
         toolExecutor: this.toolExecutor,
         concurrency: () => this.rateLimit.snapshot(),
         includeClosed: options.include_closed,
+        ...(this.isWorker ? {} : { autoWakes: this.tower.autoWakeState() }),
       });
     }
     if (method === 'missions') {
@@ -279,6 +291,19 @@ export class TowerExecTool implements ITowerExecTool {
         cwd: this.sessionContext.cwd,
         toolExecutor: this.toolExecutor,
         missionId: options.mission_id,
+      });
+    }
+    if (method === 'worker.transcript') {
+      if (this.isWorker) {
+        throw new Error('tower.worker.transcript is only available to the main agent');
+      }
+      const options = parseTowerInput(method, TowerWorkerTranscriptInputSchema, input);
+      return readTowerWorkerTranscript({
+        store: newTowerStore(this.sessionContext),
+        agentLifecycle: this.agentLifecycle,
+        agentId: options.agent_id,
+        turns: options.turns ?? 2,
+        offset: options.offset ?? 0,
       });
     }
     const store = newTowerStore(this.sessionContext);

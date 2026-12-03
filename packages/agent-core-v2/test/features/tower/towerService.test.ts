@@ -40,7 +40,13 @@ import {
   type TowerEnterFailure,
 } from '#/features/tower/tower';
 import { _setTowerFeatureAssembledForTests, TOWER_TOOL_CONTRIBUTIONS } from '#/features/tower/towerFeature';
-import { AgentTowerService, TOWER_INBOX_WAKE_VARIANT, TOWER_MODE_TOOLS } from '#/features/tower/towerService';
+import {
+  AgentTowerService,
+  TOWER_AUTO_WAKE_LIMIT,
+  TOWER_INBOX_WAKE_VARIANT,
+  TOWER_MODE_TOOLS,
+  TOWER_STALL_THRESHOLD_MS,
+} from '#/features/tower/towerService';
 import { towerKey, TowerInboxSent, type TowerInboxSentPayload } from '#/features/tower/towerOps';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 import { AgentToolRegistryService } from '#/agent/toolRegistry/toolRegistryService';
@@ -3102,6 +3108,131 @@ describe('AgentTowerService', () => {
       expect(text).toContain('w1');
       expect(text).toContain('need wider scope');
       expect(text).toContain('tower.inbox.list()');
+    });
+
+    it('pauses automatic wakes after consecutive wake turns without user input and resumes on a user prompt', async () => {
+      const tower = ix.get(IAgentTowerService);
+      await tower.enter();
+
+      for (let index = 0; index < TOWER_AUTO_WAKE_LIMIT; index += 1) {
+        const turn = loop.startTurn();
+        publishAsMain(
+          ix,
+          new TurnStarted({
+            agentId: 'main',
+            turnId: turn.id,
+            origin: { kind: 'injection', variant: TOWER_INBOX_WAKE_VARIANT },
+          }),
+        );
+        publishAsMain(ix, new TurnEnded({ agentId: 'main', turnId: turn.id, reason: 'completed' }));
+      }
+      expect(tower.autoWakeState()).toEqual({
+        consecutive: TOWER_AUTO_WAKE_LIMIT,
+        limit: TOWER_AUTO_WAKE_LIMIT,
+        paused: false,
+      });
+
+      publishInbox({ from: 'w1', to: 'tower', subject: 'held while paused', messageId: 'msg-paused' });
+      await vi.waitFor(() => {
+        expect(tower.autoWakeState().paused).toBe(true);
+      });
+      await Promise.resolve();
+      expect(loop.queue.hasPendingRequests()).toBe(false);
+
+      publishAsMain(ix, new PromptSubmitted({
+        agentId: 'main',
+        promptId: 'cron-hold',
+        userMessageId: 'cron-hold',
+        status: 'queued',
+        content: [{ type: 'text', text: 'cron' }],
+        origin: { kind: 'injection', variant: 'cron' },
+        createdAt: new Date().toISOString(),
+      }));
+      expect(tower.autoWakeState().paused).toBe(true);
+
+      publishAsMain(ix, new PromptSubmitted({
+        agentId: 'main',
+        promptId: 'user-resume',
+        userMessageId: 'user-resume',
+        status: 'queued',
+        content: [{ type: 'text', text: 'continue' }],
+        origin: { kind: 'user' },
+        createdAt: new Date().toISOString(),
+      }));
+      await flushWake();
+      const messages = drainWakeMessages();
+      expect(messages).toHaveLength(1);
+      expect(wakeText(messages[0]!)).toContain('msg-paused');
+      expect(tower.autoWakeState().paused).toBe(false);
+    });
+
+    it('alerts once per cooldown for a long-running live tower agent with a read-only transcript hint', async () => {
+      const repo = await mkdtemp(join(tmpdir(), 'tower-stall-scan-'));
+      const now = Date.now();
+      let running = true;
+      const handler = {
+        snapshot: () => ({
+          taskId: 'task-slow',
+          status: running ? 'running' : 'success',
+          fields: {
+            task: { kind: 'agent', agentId: 'agent-slow', description: 'M1 w-slow: slow build' },
+          },
+          timing: {
+            total: { startedAt: now - TOWER_STALL_THRESHOLD_MS - 60_000, endedAt: null },
+          },
+        }),
+      };
+      const handlers = vi.spyOn(ix.get(IAgentToolExecutorService), 'handlers').mockReturnValue(
+        running ? ([handler] as never) : ([] as never),
+      );
+      try {
+        await initGitRepo(repo);
+        await writeFile(join(repo, 'README.md'), '# fixture\n');
+        await execFileAsync('git', ['add', 'README.md'], { cwd: repo });
+        await execFileAsync('git', ['commit', '-m', 'initial'], { cwd: repo });
+        const store = new TowerStore(repo);
+        await store.init('session-main');
+        const [mission] = await store.plan([{ title: 'slow build', scope: ['src/slow/**'] }]);
+        await store.registerAgent({
+          name: 'w-slow',
+          kind: 'worker',
+          agentId: 'agent-slow',
+          sessionId: 'session-main',
+          missionId: mission!.id,
+          branch: mission!.branch,
+          worktree: mission!.worktree,
+          spawnedAt: new Date(now - TOWER_STALL_THRESHOLD_MS).toISOString(),
+        });
+        ix.stub(ISessionContext, { cwd: repo, sessionId: 'session-main' } as unknown as ISessionContext);
+        const tower = ix.get(IAgentTowerService);
+        await tower.enter();
+        const internals = tower as unknown as { scanStalledAgents(at?: number): Promise<void> };
+
+        await internals.scanStalledAgents(now);
+        await flushWake();
+        const first = drainWakeMessages();
+        expect(first).toHaveLength(1);
+        expect(wakeText(first[0]!)).toContain('tower-stall-watch');
+        expect(wakeText(first[0]!)).toContain('w-slow');
+        expect(wakeText(first[0]!)).toContain('tower.worker.transcript({agent_id:"agent-slow"})');
+
+        await internals.scanStalledAgents(now + 60_000);
+        await Promise.resolve();
+        expect(loop.queue.hasPendingRequests()).toBe(false);
+
+        await internals.scanStalledAgents(now + TOWER_STALL_THRESHOLD_MS + 60_000);
+        await flushWake();
+        const second = drainWakeMessages();
+        expect(second).toHaveLength(1);
+        expect(wakeText(second[0]!)).toContain('tower-stall-watch');
+
+        running = false;
+        handlers.mockReturnValue([] as never);
+        await tower.exit();
+      } finally {
+        handlers.mockRestore();
+        await rm(repo, { recursive: true, force: true });
+      }
     });
 
     it('warns in the wake text when the tower state was recovered after a loss', async () => {

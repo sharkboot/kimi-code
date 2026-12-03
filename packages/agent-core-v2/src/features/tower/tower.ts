@@ -79,6 +79,12 @@ export function towerEnterFailureMessage(failure: TowerEnterFailure): string {
   }
 }
 
+export interface TowerAutoWakeState {
+  readonly consecutive: number;
+  readonly limit: number;
+  readonly paused: boolean;
+}
+
 export interface IAgentTowerService {
   readonly _serviceBrand: undefined;
 
@@ -87,6 +93,7 @@ export interface IAgentTowerService {
   exit(reason?: TowerExitReason): Promise<void>;
   isBranchLeased(branch: string): boolean;
   withBranchLease<T>(branch: string, execute: () => Promise<T>): Promise<T>;
+  autoWakeState(): TowerAutoWakeState;
 }
 
 export const IAgentTowerService = createDecorator<IAgentTowerService>('agentTowerService');
