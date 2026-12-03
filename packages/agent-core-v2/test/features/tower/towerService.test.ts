@@ -3298,6 +3298,30 @@ describe('AgentTowerService', () => {
       }
     });
 
+    it('starts the reconcile watcher when restoring an already-active tower session', async () => {
+      const tower = ix.get(IAgentTowerService);
+      let active = true;
+      const activeSpy = vi.spyOn(tower, 'isActive', 'get').mockImplementation(() => active);
+      const internals = tower as unknown as {
+        reconcileTimer: unknown;
+        restoreTowerTools(): void;
+        stopReconcileWatch(): void;
+      };
+      try {
+        active = false;
+        internals.restoreTowerTools();
+        expect(internals.reconcileTimer).toBeUndefined();
+
+        active = true;
+        internals.restoreTowerTools();
+        expect(internals.reconcileTimer).toBeDefined();
+      } finally {
+        internals.stopReconcileWatch();
+        activeSpy.mockRestore();
+      }
+      expect(internals.reconcileTimer).toBeUndefined();
+    });
+
     it('warns in the wake text when the tower state was recovered after a loss', async () => {
       const repo = await mkdtemp(join(tmpdir(), 'tower-wake-recovered-'));
       try {

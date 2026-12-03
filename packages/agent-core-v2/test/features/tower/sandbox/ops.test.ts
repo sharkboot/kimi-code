@@ -1589,6 +1589,9 @@ describe('readTowerWorkerTranscript', () => {
         totalTurns: 0,
         turns: [],
       });
+      await expect(
+        readTowerWorkerTranscript({ store, agentLifecycle: lifecycle, agentId: 'agent-dead', turns: 2, offset: 2 }),
+      ).rejects.toThrow(/exceeds total turns \(0\)/);
       expect(submit).not.toHaveBeenCalled();
       expect(notify).not.toHaveBeenCalled();
     } finally {

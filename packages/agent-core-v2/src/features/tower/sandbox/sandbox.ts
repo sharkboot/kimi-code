@@ -394,8 +394,8 @@ export async function runTowerSandbox(options: RunTowerSandboxOptions): Promise<
     };
   } catch (error) {
     let message: string;
-    if (error instanceof Error) {
-      message = error.message;
+    if (typeof error === 'string') {
+      message = error;
     } else {
       try {
         message = formatInSandbox(

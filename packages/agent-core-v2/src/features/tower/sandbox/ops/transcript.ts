@@ -67,6 +67,11 @@ export async function readTowerWorkerTranscript(input: {
   };
   const handle = agentLifecycle.handleOf(entry.agentId);
   if (handle === undefined) {
+    if (offset > 0) {
+      throw new TowerProtocolError(
+        `offset ${String(offset)} exceeds total turns (0) for inactive agent ${entry.name} (${entry.agentId})`,
+      );
+    }
     return {
       agentId: entry.agentId,
       name: entry.name,

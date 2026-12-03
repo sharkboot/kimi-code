@@ -537,6 +537,13 @@ describe('runTowerSandbox', () => {
     ));
     expect(custom.isError).toBe(true);
     expect(custom.errorMessage).toBe('custom failure');
+
+    const proxied = await runTowerSandbox(makeOptions(
+      'throw new Proxy({}, { getPrototypeOf() { while (true) {} }, get() { while (true) {} } });',
+      { budget: { timeoutMs: 2_000, syncTimeoutMs: 100, maxOutputChars: 500 } },
+    ));
+    expect(proxied.isError).toBe(true);
+    expect(proxied.errorMessage).toBe('tower exec failed with an unformattable thrown value');
   });
 
   it('drains chained un-awaited tower calls to a fixed point before returning', async () => {
