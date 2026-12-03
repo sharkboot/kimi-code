@@ -12,7 +12,6 @@ import {
   IWorktreeService,
   getLiveSessionById,
   isError2,
-  isVisibleToClient,
   type Scope,
   type VisibilityClientKind,
 } from '@moonshot-ai/agent-core-v2';
@@ -159,18 +158,15 @@ export class WorktreeInventory {
   }
 
   private async sessionsByDirectory(filter?: WorktreeVisibilityFilter): Promise<SessionsByDirectory> {
-    const page = await this.core.accessor.get(ISessionIndex).listRecent({ includeArchived: true });
+    const page = await this.core.accessor.get(ISessionIndex).listRecent({
+      includeArchived: true,
+      workspaceIds: filter?.visibleWorkspaceIds === undefined ? undefined : [...filter.visibleWorkspaceIds],
+      visibility: filter?.clientKind,
+    });
     const entries: { readonly key: string; readonly ref: WorktreeSessionRef }[] = [];
     const canonicalByCwd = new Map<string, string>();
     for (const summary of page.items) {
       if (summary.cwd === undefined) continue;
-      if (
-        filter !== undefined &&
-        (!isVisibleToClient(summary.visibility, filter.clientKind) ||
-          (filter.visibleWorkspaceIds !== undefined && !filter.visibleWorkspaceIds.has(summary.workspaceId)))
-      ) {
-        continue;
-      }
       let key = canonicalByCwd.get(summary.cwd);
       if (key === undefined) {
         key = await canonical(summary.cwd);
